@@ -13,6 +13,8 @@ const GUARDIAN_REQUIRED =
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function createMockStore(now = () => Date.now()) {
+  // This store's own copy, so customers who open an account (addPrincipal) are not shared between stores.
+  const principals = fixtures.principals.map((p) => ({ ...p }));
   const sessions = new Map(); // token -> session
   const consents = []; // MeConsentOut rows (plus external_ref)
   const requests = []; // DataRequestOut rows (plus external_ref, _receivedMs)
@@ -29,7 +31,7 @@ export function createMockStore(now = () => Date.now()) {
   }
 
   function principalByRef(ref) {
-    return fixtures.principals.find((p) => p.external_ref === ref) ?? null;
+    return principals.find((p) => p.external_ref === ref) ?? null;
   }
 
   function dataRequestRow(p, type, details, channel, channelReference, receivedMs, id = randomUUID(), fixedStatus = null) {
@@ -76,8 +78,15 @@ export function createMockStore(now = () => Date.now()) {
 
   return {
     fixtures,
+    principals,
+    /** A customer who opened an account in an example app (POST /signup in demo mode). */
+    addPrincipal({ external_ref, label, preferred_language = 'en' }) {
+      const p = { external_ref, principal_id: randomUUID(), label, preferred_language, acts_through_guardian: false, guardian_verified: false };
+      principals.push(p);
+      return p;
+    },
     mint({ external_ref, principal_id, acting_as = 'data_principal', capabilities, ttl_seconds = 900 }) {
-      const p = external_ref ? principalByRef(external_ref) : fixtures.principals.find((x) => x.principal_id === principal_id);
+      const p = external_ref ? principalByRef(external_ref) : principals.find((x) => x.principal_id === principal_id);
       if (!p) return { status: 404, body: { detail: 'principal not found' } };
       if (acting_as === 'guardian' && !p.acts_through_guardian)
         return { status: 422, body: { detail: 'principal does not act through a guardian' } };
@@ -98,7 +107,7 @@ export function createMockStore(now = () => Date.now()) {
       return { status: 201, body: session };
     },
     check({ external_ref, principal_id, purpose_code }) {
-      const p = external_ref ? principalByRef(external_ref) : fixtures.principals.find((x) => x.principal_id === principal_id);
+      const p = external_ref ? principalByRef(external_ref) : principals.find((x) => x.principal_id === principal_id);
       if (!p) return { status: 404, body: { detail: 'principal not found' } };
       const c = consents.find((r) => r._ref === p.external_ref && r.purpose_code === purpose_code && r.status === 'active');
       if (!c) return { status: 200, body: { allowed: false, basis: null, consent_id: null, expires_at: null, ledger_event_id: null, ledger_hash: null } };

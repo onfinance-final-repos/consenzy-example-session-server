@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { request as httpRequest } from 'node:http';
 import { configFromEnv, createApp } from '../src/server.js';
 
 function listen(app) {
@@ -336,7 +337,7 @@ describe('live mode, several organisations (CONSENZY_ORGS_FILE)', () => {
   test('refuses a bad file', () => {
     const bad = (d) => () => configFromEnv(env, read(d));
     assert.throws(bad({ ...doc, orgs: [{ ...doc.orgs[0], app_keys: { flutter: 'cps_x' } }] }), /app_keys\.flutter must be an org API key/);
-    assert.throws(bad({ ...doc, orgs: [{ ...doc.orgs[0], app_keys: { web: 'cdm_x' } }] }), /app_keys\.web is not one of/);
+    assert.throws(bad({ ...doc, orgs: [{ ...doc.orgs[0], app_keys: { desktop: 'cdm_x' } }] }), /app_keys\.desktop is not one of/);
     assert.throws(bad({ ...doc, orgs: [{ ...doc.orgs[0], app_keys: ['cdm_x'] }] }), /app_keys must be an object/);
     assert.throws(bad({ ...doc, orgs: [] }), /non-empty/);
     assert.throws(bad({ ...doc, orgs: [{ ...doc.orgs[0], api_key: 'cps_x' }] }), /cdm_/);
@@ -436,5 +437,121 @@ describe('open an account (POST /signup)', () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe('web bank (web/)', () => {
+  test('demo mode: serves the site per organisation, its assets, and a same-origin session', async () => {
+    const server = await listen(createApp(configFromEnv({})));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const page = await fetch(`${base}/o/onfi-demo-bank/`);
+      assert.equal(page.status, 200);
+      assert.match(page.headers.get('content-type'), /text\/html/);
+      assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+      assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+      assert.match(await page.text(), /\/web\/app\.js/);
+      for (const asset of ['/web/app.js', '/web/styles.css', '/web/vendor/consenzy/index.js', '/web/vendor/consenzy/widget.js']) {
+        const r = await fetch(base + asset);
+        assert.equal(r.status, 200, asset);
+        await r.arrayBuffer();
+      }
+      assert.equal((await fetch(`${base}/web/nope.js`)).status, 404);
+      assert.match(await (await fetch(`${base}/`)).text(), /Open the web bank/);
+      const s = await call(base, 'POST', '/o/onfi-demo-bank/session', { body: { external_ref: 'CUST-DEMO-0001' }, headers: { 'x-consenzy-app': 'web' } });
+      assert.equal(s.status, 200);
+      assert.equal(s.body.base_url, base, 'the mock /v1/me is on this same origin');
+    } finally {
+      server.close();
+    }
+  });
+
+  describe('live mode', () => {
+    const doc = {
+      base_url: 'https://consenzy.example',
+      orgs: [
+        {
+          slug: 'demo-bank',
+          name: 'Demo Bank',
+          api_key: 'cdm_bank_key',
+          app_keys: { web: 'cdm_bank_web' },
+          customers: [{ external_ref: 'CUST-DEMO-0001', label: 'Asha', acts_through_guardian: false }]
+        },
+        { slug: 'demo-nbfc', name: 'Demo Finance', api_key: 'cdm_nbfc_key', customers: [{ external_ref: 'CUST-DEMO-0001', label: 'Asha', acts_through_guardian: false }] }
+      ]
+    };
+    let server;
+    let base;
+    const calls = [];
+    before(async () => {
+      const fakeFetch = async (url, init) => {
+        calls.push({ url: String(url), method: init.method, headers: init.headers, body: init.body ? Buffer.from(init.body).toString() : undefined });
+        if (String(url).endsWith('/v1/principal-sessions'))
+          return new Response(JSON.stringify({ token: 'cps_live', expires_at: 'x', acting_as: 'data_principal', capabilities: [] }), { status: 201, headers: { 'content-type': 'application/json' } });
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'content-type': 'application/json', 'retry-after': '3', 'set-cookie': 'a=b' } });
+      };
+      const config = configFromEnv({ CONSENZY_MODE: 'live', CONSENZY_ORGS_FILE: '/orgs.json' }, () => JSON.stringify(doc));
+      server = await listen(createApp({ ...config, fetch: fakeFetch }));
+      base = `http://127.0.0.1:${server.address().port}`;
+    });
+    after(() => server.close());
+
+    test('a web session uses the web key and points the browser at the relay', async () => {
+      calls.length = 0;
+      const s = await call(base, 'POST', '/o/demo-bank/session', { body: { external_ref: 'CUST-DEMO-0001' }, headers: { 'x-consenzy-app': 'web' } });
+      assert.equal(s.status, 200);
+      assert.equal(s.body.base_url, `${base}/consenzy`);
+      assert.equal(calls[0].headers.authorization, 'Bearer cdm_bank_web');
+      const app = await call(base, 'POST', '/o/demo-bank/session', { body: { external_ref: 'CUST-DEMO-0001' }, headers: { 'x-consenzy-app': 'android' } });
+      assert.equal(app.body.base_url, 'https://consenzy.example', 'the apps still call Consenzy directly');
+      const nbfc = await call(base, 'POST', '/o/demo-nbfc/session', { body: { external_ref: 'CUST-DEMO-0001' }, headers: { 'x-consenzy-app': 'web' } });
+      assert.equal(calls.at(-1).headers.authorization, 'Bearer cdm_nbfc_key', 'no web key: the organisation key');
+      assert.equal(nbfc.body.base_url, `${base}/consenzy`);
+    });
+
+    test('the relay passes /v1/me calls on with the principal session only', async () => {
+      calls.length = 0;
+      const r = await fetch(`${base}/consenzy/v1/me/consents`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer cps_live', 'content-type': 'application/json', 'idempotency-key': 'k-1', cookie: 'portal=1', 'x-consenzy-app': 'web' },
+        body: '{"notice_id":"n","purpose_ids":["p"],"channel":"web"}'
+      });
+      assert.equal(r.status, 201);
+      assert.equal(r.headers.get('retry-after'), '3');
+      assert.equal(r.headers.get('set-cookie'), null);
+      assert.equal(r.headers.get('cache-control'), 'no-store');
+      assert.equal(calls[0].url, 'https://consenzy.example/v1/me/consents');
+      assert.equal(calls[0].method, 'POST');
+      assert.equal(calls[0].body, '{"notice_id":"n","purpose_ids":["p"],"channel":"web"}');
+      assert.equal(calls[0].headers.authorization, 'Bearer cps_live');
+      assert.equal(calls[0].headers['idempotency-key'], 'k-1');
+      assert.equal(calls[0].headers['content-type'], 'application/json');
+      for (const h of Object.keys(calls[0].headers))
+        assert.ok(['authorization', 'content-type', 'accept', 'accept-language', 'idempotency-key', 'user-agent'].includes(h), `${h} must not be relayed`);
+
+      await fetch(`${base}/consenzy/v1/me?x=1`, { headers: { authorization: 'Bearer cps_live' } });
+      await fetch(`${base}/consenzy/v1/me/notice?language=hi`, { headers: { authorization: 'Bearer cps_live' } });
+      assert.deepEqual(calls.slice(1).map((c) => [c.method, c.url]), [
+        ['GET', 'https://consenzy.example/v1/me?x=1'],
+        ['GET', 'https://consenzy.example/v1/me/notice?language=hi']
+      ]);
+    });
+
+    test('the relay refuses org keys, other methods and paths outside /v1/me', async () => {
+      calls.length = 0;
+      assert.equal((await fetch(`${base}/consenzy/v1/me`)).status, 401);
+      assert.equal((await fetch(`${base}/consenzy/v1/me`, { headers: { authorization: 'Bearer cdm_bank_key' } })).status, 401);
+      assert.equal((await fetch(`${base}/consenzy/v1/me`, { method: 'DELETE', headers: { authorization: 'Bearer cps_live' } })).status, 405);
+      const raw = await new Promise((resolve, reject) => {
+        const req = httpRequest(`${base}/consenzy/v1/me/%2e%2e/consents`, { headers: { authorization: 'Bearer cps_live' } }, (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(raw, 404);
+      assert.equal(calls.length, 0, 'nothing reached Consenzy');
+    });
   });
 });

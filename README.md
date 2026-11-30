@@ -28,6 +28,41 @@ The example apps:
 Each app also has a fully in-app demo mode (no server at all). Point an app at this server to see the real
 token flow.
 
+## Web bank
+
+The same server also serves a **web example**: a net-banking site for each organisation at `/o/<slug>/` (one site,
+themed per organisation, in [`web/`](web/)). Open it in any browser, on a laptop or a phone:
+
+```
+http://localhost:8787/o/onfi-demo-bank/            # demo mode or live mode
+https://<your-tunnel>/o/onfi-demo-nbfc/            # behind a tunnel (TRUST_PROXY=1)
+```
+
+`GET /` lists every organisation with an **Open the web bank** link. The site has the mobile apps' screens: log in as a
+demo customer or open an account, the first-run privacy choices, Home, Offers (gated by `POST /consent-check`, fail
+closed), a Privacy centre and Profile. Consent, withdrawal and rights requests use Consenzy's own drop-in widgets
+(`<cdm-consent-banner>`, `<cdm-consent-manager>`, `<cdm-rights-request>` from `@onfinance/consenzy/widget`, vendored
+in [`web/vendor/consenzy/`](web/vendor/consenzy/VERSION)) themed with the organisation's colours, so what a customer
+does here is what a bank's real site would embed. The balances, transactions and offers are fake.
+
+How it reaches Consenzy:
+
+- It calls this server's routes with `X-Consenzy-App: web`, so with a `web` entry in `app_keys` its sessions,
+  consents and requests record the organisation's **Web app** application.
+- The browser needs Consenzy's principal API (`/v1/me`). In demo mode that is the mock on this same origin. In live
+  mode `/session` answers the web example with `base_url: https://<this server>/consenzy`, and this server relays
+  `/consenzy/v1/me/*` to Consenzy: only `/v1/me`, only GET and POST, only with a principal session (`Bearer cps_…`),
+  and only the content-type, accept, accept-language, idempotency-key and user-agent headers. The org keys are never
+  used for it. A real site instead lists its origin under the web application's **allowed origins** in Consenzy
+  (console › Applications) and calls Consenzy directly; the relay exists because a quick tunnel's URL changes on every
+  restart.
+- The page is served with a strict Content-Security-Policy (`script-src 'self'`, `connect-src 'self'`,
+  `frame-ancestors 'none'`) and never sees a `cdm_` key.
+
+To update the vendored SDK: in `consent-data-master/sdks/js` run `npm ci && npm run build`, then copy
+`dist/index.js`, `dist/widget.js` and `dist/chunk-*.js` (without their source-map comments) into `web/vendor/consenzy/`
+and update `VERSION`.
+
 ## Run it
 
 Requires Node.js 20.10 or later.
@@ -100,13 +135,13 @@ organisation is refused with 403. `TRUST_PROXY=1` takes the scheme and host from
 are the tunnel's https ones (for example behind `cloudflared tunnel --url http://localhost:8787`).
 
 **One key per app (optional).** Register each app in the organisation (console › Applications: Flutter, React Native,
-Android, iOS), issue it its own key with `application_id` set, and list those keys under the organisation:
+Android, iOS, Web), issue it its own key with `application_id` set, and list those keys under the organisation:
 
 ```json
-{ "slug": "onfi-demo-bank", "api_key": "cdm_…", "app_keys": { "flutter": "cdm_…", "react_native": "cdm_…", "android": "cdm_…", "ios": "cdm_…" }, "customers": [] }
+{ "slug": "onfi-demo-bank", "api_key": "cdm_…", "app_keys": { "flutter": "cdm_…", "react_native": "cdm_…", "android": "cdm_…", "ios": "cdm_…", "web": "cdm_…" }, "customers": [] }
 ```
 
-Every example app sends `X-Consenzy-App: flutter | react_native | android | ios`. The server answers `/session`,
+Every example app sends `X-Consenzy-App: flutter | react_native | android | ios`, and the web bank sends `web`. The server answers `/session`,
 `/consent-check` and `/signup` with that app's key, so the sessions it mints record the application, and so do the
 consents, rights requests and new customers made in them (the console's Consents page filters by Application). A
 request without the header, or from an app with no key here, uses `api_key`.
@@ -161,6 +196,8 @@ entity (bank, NBFC, insurer, AMC, payments), and writes the file above:
 - **Guardians (s.9).** Mint `acting_as: "guardian"` only after you have authenticated the parent or lawful guardian,
   and verify the guardian once in Consenzy (`POST /v1/principals/{id}/guardian-verification`).
 - Keep the TTL short (this example uses 900 seconds) and serve the endpoint over HTTPS only.
+- **Web: call Consenzy directly.** Drop the `/consenzy` relay: add your site's origin to its web application's allowed
+  origins in Consenzy and return Consenzy's own URL as `base_url`.
 
 ## Licence
 

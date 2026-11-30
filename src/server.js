@@ -7,12 +7,21 @@
 // Live mode serves one organisation (CONSENZY_API_KEY) or several (CONSENZY_ORGS_FILE). With several, each has its own
 // routes under /o/<slug> (/o/<slug>/session, /o/<slug>/consent-check, /o/<slug>/demo-customers), so an app picks the
 // organisation by the session server URL it is given (https://host/o/<slug>); the routes at / serve the default one.
+//
+// It also serves the web example: a net-banking site at /o/<slug>/ (web/), which signs customers in through these same
+// routes and shows Consenzy's drop-in consent widgets. In live mode the browser reaches Consenzy's /v1/me through
+// /consenzy/v1/me on this server (see the relay below), so the site works on any tunnel URL without a CORS change.
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createMockStore, mockPrincipalApi } from './mock.js';
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
+// Request and response headers the /v1/me relay passes on; nothing else crosses (no cookies, no forwarded hosts).
+const RELAY_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language', 'idempotency-key', 'user-agent'];
+const RELAY_RESPONSE_HEADERS = ['content-type', 'retry-after'];
 
 // Demo mode brands the OnFinance demo organisations' paths like the live ones, so an app themed for /o/onfi-demo-nbfc
 // looks the same before and after the server is switched to live mode. Any other path gets the fictional Demo Bank.
@@ -71,9 +80,50 @@ export function createApp(config) {
       next();
     });
   }
-  app.use(express.json({ limit: '32kb' }));
   const store = config.mode === 'demo' ? createMockStore() : null;
   const doFetch = config.fetch ?? fetch;
+
+  // Live mode: the web example's path to Consenzy's principal API. A real site registers its origin on its web
+  // application in Consenzy (Settings › Applications › allowed origins) and calls Consenzy directly; this demo relays
+  // instead, because a quick tunnel's URL changes on every restart. Only /v1/me, only with a principal session token
+  // (Bearer cps_…), which can act for one customer and nothing else; this server's org keys are never used here.
+  // Registered before express.json so the body is passed on byte for byte.
+  if (!store) {
+    app.use('/consenzy/v1/me', express.raw({ type: () => true, limit: '64kb' }), async (req, res) => {
+      const auth = req.get('authorization') ?? '';
+      if (!/^Bearer cps_[A-Za-z0-9._~+/=-]+$/.test(auth)) return res.status(401).json({ detail: 'a principal session (Bearer cps_…) is required' });
+      if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ detail: 'method not allowed' });
+      const target = new URL(`/v1/me${req.url.replace(/^\/(?=\?|$)/, '')}`, config.baseUrl);
+      // new URL resolves ../ and %2e%2e: whatever was asked for must still be inside /v1/me.
+      if (target.pathname !== '/v1/me' && !target.pathname.startsWith('/v1/me/')) return res.status(404).json({ detail: 'not found' });
+      const headers = { authorization: auth };
+      for (const h of RELAY_REQUEST_HEADERS) {
+        const v = req.get(h);
+        if (v) headers[h] = v;
+      }
+      let upstream;
+      try {
+        upstream = await doFetch(target, {
+          method: req.method,
+          headers,
+          body: req.method === 'POST' && Buffer.isBuffer(req.body) && req.body.length ? req.body : undefined,
+          redirect: 'error',
+          signal: AbortSignal.timeout(20_000)
+        });
+      } catch {
+        return res.status(502).json({ detail: 'Consenzy is unreachable' });
+      }
+      res.status(upstream.status).set('cache-control', 'no-store');
+      for (const h of RELAY_RESPONSE_HEADERS) {
+        const v = upstream.headers.get(h);
+        if (v) res.set(h, v);
+      }
+      res.send(Buffer.from(await upstream.arrayBuffer()));
+    });
+  }
+  app.use(express.json({ limit: '32kb' }));
+  // The web example's scripts and styles (the page itself is served per organisation at /o/<slug>/).
+  app.use('/web', express.static(WEB_DIR, { index: false, fallthrough: false, setHeaders: (res) => res.set('x-content-type-options', 'nosniff') }));
 
   /** @type {Org[]} */
   const orgs = store
@@ -102,7 +152,11 @@ export function createApp(config) {
     const rows = orgs
       .map((o) => {
         const i = orgInfo(req, o);
-        return `<tr><td>${esc(o.name)}${o.reType ? ` <small>(${esc(o.reType)})</small>` : ''}</td><td><code>${esc(i.session_server_url)}</code></td></tr>`;
+        const site = `${originOf(req)}/o/${o.slug}/`;
+        return (
+          `<tr><td>${esc(o.name)}${o.reType ? ` <small>(${esc(o.reType)})</small>` : ''}</td><td><code>${esc(i.session_server_url)}</code></td>` +
+          `<td><a href="${esc(site)}">Open the web bank</a></td></tr>`
+        );
       })
       .join('');
     res
@@ -111,12 +165,27 @@ export function createApp(config) {
       .send(
         `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Consenzy session server</title>` +
           `<style>body{font:15px system-ui;margin:16px;max-width:720px}td{padding:8px 6px;border-top:1px solid #ddd;vertical-align:top}code{word-break:break-all}</style>` +
-          `<h1>Consenzy session server</h1><p>Mode: ${esc(config.mode)}. Paste an organisation's URL into the app's <b>Session server URL</b>.</p>` +
+          `<h1>Consenzy session server</h1><p>Mode: ${esc(config.mode)}. Paste an organisation's URL into the app's <b>Session server URL</b>, or open its web bank in any browser.</p>` +
           `<table>${rows}</table>`
       );
   });
 
   const routes = express.Router();
+
+  // The web example (web/index.html): a net-banking site for this organisation. It calls the routes below with
+  // X-Consenzy-App: web, and Consenzy's /v1/me on this same origin (demo: the mock; live: the relay above).
+  const connectSrc = ["'self'", ...(config.publicUrl ? [new URL(config.publicUrl).origin] : [])].join(' ');
+  routes.get('/', (_req, res) => {
+    res.sendFile('index.html', {
+      root: WEB_DIR,
+      headers: {
+        'content-security-policy': `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ${connectSrc}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-cache'
+      }
+    });
+  });
 
   // Who the app is talking to, for its branding: {slug, name, re_type}. Never a key.
   routes.get('/organization', (req, res) => {
@@ -155,9 +224,11 @@ export function createApp(config) {
       if (out.status !== 201) return res.status(out.status).json(out.body);
       return res.json({ ...out.body, base_url: config.publicUrl ?? originOf(req), mode: 'demo' });
     }
-    const upstream = await callConsenzy(org, '/v1/principal-sessions', mintBody, appOf(req));
+    const caller = appOf(req);
+    const upstream = await callConsenzy(org, '/v1/principal-sessions', mintBody, caller);
     if (upstream.status !== 201) return res.status(upstream.status === 404 ? 404 : 502).json({ detail: upstream.body?.detail ?? 'session mint failed' });
-    return res.json({ ...upstream.body, base_url: config.baseUrl, mode: 'live' });
+    // The web example reaches /v1/me through this server's relay (same origin); the apps go to Consenzy directly.
+    return res.json({ ...upstream.body, base_url: caller === 'web' ? `${originOf(req)}/consenzy` : config.baseUrl, mode: 'live' });
   });
 
   routes.post('/consent-check', async (req, res) => {
@@ -329,7 +400,7 @@ function esc(s) {
  * (Settings › Applications) with its own API key, so the sessions it mints, and the consents and requests given in
  * them, record which app they came from.
  */
-export const APP_KINDS = ['flutter', 'react_native', 'android', 'ios'];
+export const APP_KINDS = ['flutter', 'react_native', 'android', 'ios', 'web'];
 
 /** The calling app, from X-Consenzy-App; undefined when absent or unknown (the organisation's own key is used). */
 export function appOf(req) {

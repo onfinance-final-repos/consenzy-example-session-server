@@ -54,7 +54,7 @@ curl -s -X POST localhost:8787/consent-check -H 'content-type: application/json'
 ## Live mode (a real Consenzy organisation)
 
 1. In the Consenzy portal, register the app under **Configuration → Applications** and issue an API key for this
-   backend under **Settings → API Keys** with the `sessions:mint` and `consents:check` scopes.
+   backend under **Settings → API Keys** with the `sessions:mint`, `consents:check`, `consents:write`, `requests:read`, `requests:write` and `config:write` scopes (a principal session gets only what its minting key holds).
 2. Create principals with the external references you want to test (or set `ALLOWED_EXTERNAL_REFS` to your own).
 3. Copy `.env.example` to `.env` (git-ignored) and set:
 
@@ -68,6 +68,90 @@ curl -s -X POST localhost:8787/consent-check -H 'content-type: application/json'
 
 The server refuses to start in live mode without both values, and refuses a key that is not an org key (`cdm_…`).
 It never returns the key to the app: `/session` returns only the `cps_…` session token.
+
+## Live mode, several organisations
+
+One server can serve several Consenzy organisations, each with its own key and customers. Point
+`CONSENZY_ORGS_FILE` at a JSON file (keep it outside the repository, mode 600):
+
+```json
+{
+  "base_url": "https://consenzy.onfinance.ai",
+  "default_org": "onfi-demo-bank",
+  "orgs": [
+    {
+      "slug": "onfi-demo-bank", "name": "OnFi Demo Bank", "re_type": "Bank", "api_key": "cdm_…",
+      "customers": [{ "external_ref": "CUST-DEMO-0001", "label": "Asha Verma (adult customer)", "acts_through_guardian": false }]
+    }
+  ]
+}
+```
+
+```bash
+CONSENZY_MODE=live CONSENZY_ORGS_FILE=$HOME/.consenzy-demo/session-server.orgs.json TRUST_PROXY=1 npm start
+```
+
+Each organisation gets its own routes under `/o/<slug>` (`/o/<slug>/session`, `/o/<slug>/consent-check`,
+`/o/<slug>/demo-customers`), so an app picks the organisation by the session server URL it is given, for example
+`https://<host>/o/onfi-demo-nbfc`. Every example app keeps that path when it calls the server, so no app change is
+needed. The routes at `/` serve `default_org`. `GET /orgs` lists each organisation's URL (never a key), and `/` shows
+the same list as a page to open on a phone. Each organisation's customers are its own: a customer of another
+organisation is refused with 403. `TRUST_PROXY=1` takes the scheme and host from `X-Forwarded-*`, so the URLs it prints
+are the tunnel's https ones (for example behind `cloudflared tunnel --url http://localhost:8787`).
+
+**One key per app (optional).** Register each app in the organisation (console › Applications: Flutter, React Native,
+Android, iOS), issue it its own key with `application_id` set, and list those keys under the organisation:
+
+```json
+{ "slug": "onfi-demo-bank", "api_key": "cdm_…", "app_keys": { "flutter": "cdm_…", "react_native": "cdm_…", "android": "cdm_…", "ios": "cdm_…" }, "customers": [] }
+```
+
+Every example app sends `X-Consenzy-App: flutter | react_native | android | ios`. The server answers `/session`,
+`/consent-check` and `/signup` with that app's key, so the sessions it mints record the application, and so do the
+consents, rights requests and new customers made in them (the console's Consents page filters by Application). A
+request without the header, or from an app with no key here, uses `api_key`.
+
+### The OnFinance demo organisations
+
+[`demo-orgs/`](demo-orgs/) sets up five demo organisations on a Consenzy deployment, one per kind of regulated
+entity (bank, NBFC, insurer, AMC, payments), and writes the file above:
+
+1. [`create_demo_orgs.py`](demo-orgs/create_demo_orgs.py) runs inside the deployment's API container (where the
+   operator token is), creates the organisations, invites their first Admin and prints one key per organisation:
+
+   ```bash
+   mkdir -p ~/.consenzy-demo && (umask 077; ssh <you>@<consenzy-host> \
+     'docker exec -i -e INVITE_EMAIL=you@onfinance.in consenzy-api-1 python -' \
+     < demo-orgs/create_demo_orgs.py > ~/.consenzy-demo/bootstrap.json)
+   ```
+
+2. [`seed_demo_orgs.py`](demo-orgs/seed_demo_orgs.py) uses those keys over the public API: purposes for that kind of
+   entity (always including `marketing`, which the apps' consent check uses), privacy notice v1 in English and Hindi,
+   test customers `CUST-DEMO-0001`, `CUST-DEMO-0002` and `CUST-DEMO-CHILD-7` (guardian verified) with no consents, eight
+   more customers with consents and rights requests so the console has data, and a key for this server
+   (`sessions:mint`, `consents:check`, plus `consents:write`, `requests:read`, `requests:write` and `config:write`:
+   a principal session gets only what its minting key holds, and `/signup` creates customers):
+
+   ```bash
+   python3 demo-orgs/seed_demo_orgs.py --contact-email you@onfinance.in --revoke-seed-key
+   ```
+
+   It is safe to run again: it reuses what exists, issues a fresh session-server key and revokes the previous one.
+   `--dry-run` prints the plan. Every person is synthetic; guardian addresses are plus-aliases of `--contact-email`.
+
+3. Optional: [`push_to_investigation.mjs`](demo-orgs/push_to_investigation.mjs) pushes one organisation's evidence
+   (profile, purpose register, notice versions, consent ledger with withdrawals, rights requests, breaches, audit
+   trail, hash-chain checks) into an Investigation platform pipeline as entities and files, so a DPDP audit can run on
+   it. It reads only Consenzy's internal principal ids, never names, emails or phone numbers. The audit's findings
+   come back through the organisation's Settings › Integrations › Investigation Platform webhook:
+
+   ```bash
+   INVESTIGATION_CLI_DIR=<investigation-saver>/apps/cli node demo-orgs/push_to_investigation.mjs \
+     ~/.consenzy-demo/investigation-sync.json [--dry-run]
+   ```
+
+   The config (mode 600) names `base_url`, `org_slug`, a read-only Consenzy `api_key`, the platform `pipeline_id` and
+   `tenant`; the platform side uses the Investigation CLI's own login.
 
 ## Before you copy this into production
 
